@@ -16,6 +16,8 @@ set(MODULE_PYTHON_RESOURCES
   Resources/Icons/media-control-icons/play.png
   Resources/Icons/media-control-icons/previous.png
   Resources/Icons/media-control-icons/stop.png
+  Resources/Icons/ViewMore.png
+  Resources/Icons/ViewMore2.png
   )
 
 #-----------------------------------------------------------------------------
