@@ -1,0 +1,28 @@
+name: Test trackers
+
+on:
+  pull_request:
+    paths:
+      - "Track/CineTrackLib/**"
+      - "Track/Testing/Python/**"
+      - ".github/workflows/tracker-test.yml"
+
+jobs:
+  tracker-test:
+    runs-on: ubuntu-22.04
+
+    steps:
+
+    - name: Check out SlicerCineTrack
+      uses: actions/checkout@v3
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - name: Install NumPy and SimpleITK
+      run: pip install numpy SimpleITK
+
+    - name: Test the trackers
+      run: python -m unittest discover -v -s Track/Testing/Python

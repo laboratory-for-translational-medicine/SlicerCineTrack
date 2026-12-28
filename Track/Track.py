@@ -28,6 +28,7 @@ import ctk
 import qt
 import vtk
 import SimpleITK as sitk
+import sitkUtils
 
 import slicer
 from slicer.ScriptedLoadableModule import *
@@ -37,6 +38,11 @@ from slicer import vtkMRMLSequenceNode
 from slicer import vtkMRMLSequenceBrowserNode
 from utils.Helper import SpinBox, Slider
 from utils.TrackLogic import TrackLogic
+from CineTrackLib.ComparePanel import ComparePanel
+from CineTrackLib.ImageRendering import ImageRendering
+from CineTrackLib.TrackingPanel import TrackingPanel
+from CineTrackLib.results import exportResult, readResult
+from CineTrackLib.samples import registerSamples
 from typing import List
 from slicer.util import arrayFromVolume, updateVolumeFromArray
 
@@ -67,13 +73,18 @@ class Track(ScriptedLoadableModule):
                                 "Venkat Guru Prasad ",
                                 "Homa Ahmadinoori "
                                 ]
-    self.parent.helpText = """From the input dropdown, select valid 2D cine images in the Cine
-    Images Folder, a target to track in the 3D Segmentation File, and a transforms file containing information
-    about the X,Y,Z coordinates of exactly where the target is. <br> <br>
-    For more information see <a href="https://slicercinetrack.github.io/">the online documentation</a>"""
+    self.parent.helpText = """Track a target through cine images, or play a tracking result on them. <br> <br>
+    1. Select the Cine Image Files. <br>
+    2. Select a segmentation file of the target, or draw the target in the Track Target section. <br>
+    3. Press Run Tracking. If you already have a tracking result, select it as the Transforms File and
+    press Apply. <br>
+    4. Press Play. <br> <br>
+    To try the module, open a CineTrack sample in the Sample Data module. <br> <br>
+    For more information see <a href="https://slicercinetrack.github.io/">the online documentation</a>."""
     self.parent.acknowledgementText = """
 This extension was developed by the Laboratory for Translational Medicine.
 """
+    slicer.app.connect("startupCompleted()", registerSamples)
 
 #
 # Custom Parameter Node
@@ -437,6 +448,13 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     self.inputsFormLayout.addRow('', self.columnTransformsLayout)
    
 
+    ## Target tracking area
+
+    self.trackingPanel = TrackingPanel(self)
+    self.layout.addWidget(self.trackingPanel.widget)
+    self.comparePanel = ComparePanel(self, self.trackingPanel.resultSelector)
+    self.layout.addWidget(self.comparePanel.widget)
+
     ## Sequence Area
 
     sequenceCollapsibleButton = ctk.ctkCollapsibleButton()
@@ -614,6 +632,13 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     self.overlayThicknessSlider.enabled = False
     self.visualControlsLayout.addWidget(self.overlayThicknessSlider)
 
+    # Images in the 3D view
+    self.showImagesIn3DBox = qt.QCheckBox("Show Images in 3D")
+    self.showImagesIn3DBox.enabled = False
+    self.showImagesIn3DBox.setToolTip("Show the body around the target in the 3D view. Needs 3D cine images.")
+    self.overlayColoursFormLayout.addRow(self.showImagesIn3DBox)
+    self.imageRendering = ImageRendering()
+
     # Layout for color picker
     self.overlayColoursLayout = qt.QGridLayout()
     self.overlayColoursLayout.setVerticalSpacing(15)  # space between rows
@@ -639,6 +664,7 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     # These connections ensure that we update parameter node when scene is closed
     self.addObserver(slicer.mrmlScene, slicer.mrmlScene.StartCloseEvent, self.onSceneStartClose)
     self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndCloseEvent, self.onSceneEndClose)
+    self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndImportEvent, self.onSceneEndImport)
   
 
     self.playSequenceButton.connect("clicked(bool)", self.onPlayButton)
@@ -660,6 +686,7 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     self.playbackSpeedBox.connect("valueChanged(double)", self.onPlaybackSpeedChange)
     self.opacitySlider.connect("valueChanged(double)", self.onOpacityChange)
     self.overlayOutlineOnlyBox.connect("toggled(bool)", self.onOverlayOutlineChange)
+    self.showImagesIn3DBox.connect("toggled(bool)", lambda checked: self.updateImageRendering())
     self.resetButton.connect("clicked(bool)", self.onResetButton)
     self.browseImagesButton.clicked.connect(self.onMultiFileBrowse)
     self.browseSegmentationButton.clicked.connect(self.onBrowseSegmentationFiles)
@@ -927,11 +954,14 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
       self.removeObserver(self.customParamNode, vtk.vtkCommand.ModifiedEvent,
                           self.updateGUIFromParameterNode)
     self.releasePanelConstraint()
+    self.trackingPanel.stopDrawing()
 
   def onSceneStartClose(self, caller, event):
     """
     Called just before the scene is closed.
     """
+    if self.customParamNode is not None:
+      self.trackingPanel.reset()
     # Parameter node will be reset, do not use it anymore
     self.setParameterNode(None)
 
@@ -942,6 +972,53 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     # If this module is shown while the scene is closed then recreate a new parameter node immediately
     if self.parent.isEntered:
       self.initializeParameterNode()
+
+  def onSceneEndImport(self, caller, event):
+    """
+    Called just after a scene is loaded.
+    """
+    # The current parameter node object still holds the values from before the scene was loaded
+    if self.parent.isEntered:
+      self.initializeParameterNode()
+
+  def continueLoadedScene(self):
+    """
+    Connect the module to the images, the target and the player of a scene that was loaded.
+    """
+    parameters = self.customParamNode
+
+    # Subject hierarchy ids change when a scene is loaded
+    shNode = slicer.mrmlScene.GetSubjectHierarchyNode()
+    segmentationNode = slicer.mrmlScene.GetFirstNode("3D Segmentation", "vtkMRMLScalarVolumeNode")
+    labelMapNode = slicer.mrmlScene.GetFirstNode("3D Segmentation Label Map", "vtkMRMLLabelMapVolumeNode")
+    hasTarget = bool(segmentationNode and labelMapNode)
+    parameters.node3DSegmentation = shNode.GetItemByDataNode(segmentationNode) if hasTarget else 0
+    parameters.node3DSegmentationLabelMap = shNode.GetItemByDataNode(labelMapNode) if hasTarget else 0
+
+    self.trackingPanel.restoreReferenceVolume()
+    self.removeSliceImageNodes()
+    self.currentFrameInputBox.setMaximum(parameters.totalImages)
+    self.totalFrameLabel.setText(f"of {parameters.totalImages}")
+    self.overlayThicknessSlider.enabled = hasTarget
+    if hasTarget:
+      labels = np.unique(arrayFromVolume(segmentationNode))
+      self.addAdditionalOverlayColorButtons([int(label) for label in labels if label != 0], segmentationNode)
+    browserNode = parameters.sequenceBrowserNode
+    if browserNode:
+      self.addObserver(browserNode, vtk.vtkCommand.ModifiedEvent, self.updateGUIFromParameterNode)
+      self.logic.buildOrientationMap(browserNode, parameters.sequenceNode2DImages, slicer.app.layoutManager())
+      self.updateImageRendering()
+      self.resetVisuals()
+    self.updateGUIFromParameterNode()
+
+  def removeSliceImageNodes(self):
+    """
+    Remove the image nodes that keep the last image of each slice view.
+    """
+    for node in slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode"):
+      if node.GetName() == node.GetAttribute('Sequences.BaseName'):
+        slicer.mrmlScene.RemoveNode(node.GetDisplayNode())
+        slicer.mrmlScene.RemoveNode(node)
 
   def initializeParameterNode(self):
     """
@@ -956,6 +1033,13 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     # This line basically gives setParameterNode an empty node to work with and then expects it
     # to be filled with default values through the function logic.setDefaultParameters.
     self.setParameterNode(self.logic.getParameterNode())
+
+    browserNode = self.customParamNode.sequenceBrowserNode
+    isNewBrowser = browserNode and not self.hasObserver(
+        browserNode, vtk.vtkCommand.ModifiedEvent, self.updateGUIFromParameterNode)
+    isNewTarget = self.customParamNode.node3DSegmentation and not self.targetVolumeNode()
+    if isNewBrowser or isNewTarget:
+      self.continueLoadedScene()
 
   def setParameterNode(self, inputParameterNode):
     """
@@ -1086,6 +1170,8 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     # Keep transforms inputs disabled (with tooltip) whenever pre-warped mode is active.
     # This runs on every GUI refresh, so no other code path can leave them re-enabled.
     self.updateTransformsInputsState()
+    self.trackingPanel.refresh()
+    self.comparePanel.showCurrentImage()
 
     self._updatingGUIFromParameterNode = False
 
@@ -1108,8 +1194,6 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         shNode = slicer.mrmlScene.GetSubjectHierarchyNode()
 
         if caller == "selector2DImagesFiles" and event == "pathsChanged":
-          # Remember if all inputs were previously provided
-          inputsProvided = len(self.customParamNode.files3DSegmentations) > 0 or self.selectorTransformsFile.currentPath != ''
           # Since the transformation information is relative to the 2D images loaded into 3D Slicer,
           # if the path changes, we want to remove any transforms related information. The user should
           # reselect the transforms file they wish to use with the 2D images.
@@ -1144,51 +1228,47 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
               nodeToRemove = nodes.GetItemAsObject(0)
               slicer.mrmlScene.RemoveNode(nodeToRemove)
               
-            # Remove all nodes previously created by transforms data inside the scene if all inputs were previously provided
-            if inputsProvided:
-              # Remove the Image Nodes Sequence node
-              nodes = slicer.mrmlScene.GetNodesByClassByName("vtkMRMLScalarVolumeNode", "Image Nodes Sequence")
-              nodes.UnRegister(None)
+            # Remove all nodes previously created for playback
+            # Remove the Image Nodes Sequence node
+            nodes = slicer.mrmlScene.GetNodesByClassByName("vtkMRMLScalarVolumeNode", "Image Nodes Sequence")
+            nodes.UnRegister(None)
+            if nodes.GetNumberOfItems() > 0:
+              slicer.mrmlScene.RemoveNode(nodes.GetItemAsObject(0))
+
+            # Remove the unused Sequence Browser if it exists
+            if self.customParamNode.sequenceBrowserNode:
+              slicer.mrmlScene.RemoveNode(self.customParamNode.sequenceBrowserNode)
+
+            # Remove the unused Transforms Nodes Sequence, if it exists
+            nodes = slicer.mrmlScene.GetNodesByClassByName("vtkMRMLSequenceNode", "Transform Nodes Sequence")
+            nodes.UnRegister(None)
+            if nodes.GetNumberOfItems() == 1:
               nodeToRemove = nodes.GetItemAsObject(0)
               slicer.mrmlScene.RemoveNode(nodeToRemove)
-              
-              # Remove the unused Sequence Browser if it exists
-              nodes = slicer.mrmlScene.GetNodesByClass("vtkMRMLSequenceBrowserNode")
-              nodes.UnRegister(None)
-              if nodes.GetNumberOfItems() == 1:
-                sequenceBrowserNodeToDelete = nodes.GetItemAsObject(0)
-                slicer.mrmlScene.RemoveNode(sequenceBrowserNodeToDelete)
-              
-              # Remove the unused Transforms Nodes Sequence, if it exists
-              nodes = slicer.mrmlScene.GetNodesByClassByName("vtkMRMLSequenceNode", "Transform Nodes Sequence")
-              nodes.UnRegister(None)
-              if nodes.GetNumberOfItems() == 1:
-                nodeToRemove = nodes.GetItemAsObject(0)
-                slicer.mrmlScene.RemoveNode(nodeToRemove)
-              
-              # Remove the unused Transforms Nodes Sequence containing each linear transform node, if it exists
-              nodes = slicer.mrmlScene.GetNodesByClassByName("vtkMRMLLinearTransformNode", "Transform Nodes Sequence")
-              nodes.UnRegister(None)
-              if nodes.GetNumberOfItems() == 1:
-                nodeToRemove = nodes.GetItemAsObject(0)
-                slicer.mrmlScene.RemoveNode(nodeToRemove.GetStorageNode())
-                slicer.mrmlScene.RemoveNode(nodeToRemove)
-                
-              # Remove the image nodes of each slice view used to preserve the slice views
-              nodes = slicer.mrmlScene.GetNodesByClass("vtkMRMLScalarVolumeNode")
-              nodes.UnRegister(None)
-              for node in nodes:
-                if node.GetName() == 'Image Nodes Sequence':
-                  break
-                if node.GetName() == node.GetAttribute('Sequences.BaseName'):
-                  slicer.mrmlScene.RemoveNode(node.GetDisplayNode())
-                  slicer.mrmlScene.RemoveNode(node)
 
-              # Remove the Volume Rendering Node, if it exists
-              nodes = slicer.mrmlScene.GetNodesByClassByName("vtkMRMLLinearTransformNode", "Transform Nodes Sequence")
-            # Remove all nodes created
-            else:
-              slicer.mrmlScene.Clear()
+            # Remove the unused Transforms Nodes Sequence containing each linear transform node, if it exists
+            nodes = slicer.mrmlScene.GetNodesByClassByName("vtkMRMLLinearTransformNode", "Transform Nodes Sequence")
+            nodes.UnRegister(None)
+            if nodes.GetNumberOfItems() == 1:
+              nodeToRemove = nodes.GetItemAsObject(0)
+              slicer.mrmlScene.RemoveNode(nodeToRemove.GetStorageNode())
+              slicer.mrmlScene.RemoveNode(nodeToRemove)
+              
+            # Remove the image nodes of each slice view used to preserve the slice views
+            nodes = slicer.mrmlScene.GetNodesByClass("vtkMRMLScalarVolumeNode")
+            nodes.UnRegister(None)
+            for node in nodes:
+              if node.GetName() == 'Image Nodes Sequence':
+                break
+              if node.GetName() == node.GetAttribute('Sequences.BaseName'):
+                slicer.mrmlScene.RemoveNode(node.GetDisplayNode())
+                slicer.mrmlScene.RemoveNode(node)
+
+            # Remove the Volume Rendering Node, if it exists
+            nodes = slicer.mrmlScene.GetNodesByClassByName("vtkMRMLLinearTransformNode", "Transform Nodes Sequence")
+
+            self.customParamNode.totalImages = 0
+            self.totalFrameLabel.setText("of 0")
 
           else:
             # Set a param to hold the list of paths to the cine images
@@ -1200,11 +1280,8 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                         self.customParamNode.sequenceBrowserNode.GetPlaybackActive()
             if activePlay:
               # Remove the unused Sequence Browser if it exists
-              nodes = slicer.mrmlScene.GetNodesByClass("vtkMRMLSequenceBrowserNode")
-              nodes.UnRegister(None)
-              if nodes.GetNumberOfItems() == 1:
-                sequenceBrowserNodeToDelete = nodes.GetItemAsObject(0)
-                slicer.mrmlScene.RemoveNode(sequenceBrowserNodeToDelete)
+              if self.customParamNode.sequenceBrowserNode:
+                slicer.mrmlScene.RemoveNode(self.customParamNode.sequenceBrowserNode)
               
               # Remove the image nodes of each slice view used to preserve the slice views
               nodes = slicer.mrmlScene.GetNodesByClass("vtkMRMLScalarVolumeNode")
@@ -1439,38 +1516,7 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                         return
                     structSelectorDialog.hide()
 
-                # Remove the image nodes of each slice view used to preserve the slice views
-                nodes = slicer.mrmlScene.GetNodesByClass("vtkMRMLScalarVolumeNode")
-                nodes.UnRegister(None)
-                for node in nodes:
-                    if node.GetName() == node.GetAttribute('Sequences.BaseName'):
-                        slicer.mrmlScene.RemoveNode(node.GetDisplayNode())
-                        slicer.mrmlScene.RemoveNode(node)
-
-                # Remove the label map node and the nodes it referenced, all created by the previous node
-                nodes = slicer.mrmlScene.GetNodesByClass("vtkMRMLLabelMapVolumeNode")
-                nodes.UnRegister(None)
-                if nodes.GetNumberOfItems() == 1:
-                    nodeToRemove = nodes.GetItemAsObject(0)
-                    slicer.mrmlScene.RemoveNode(nodeToRemove.GetDisplayNode())
-                    if nodeToRemove.GetNumberOfDisplayNodes() == 1:
-                        slicer.mrmlScene.RemoveNode(nodeToRemove.GetDisplayNode().GetNodeReference('volumeProperty'))
-                        slicer.mrmlScene.RemoveNode(nodeToRemove.GetDisplayNode())
-                    slicer.mrmlScene.RemoveNode(nodeToRemove.GetStorageNode())
-                    slicer.mrmlScene.RemoveNode(nodeToRemove)
-
-                # Remove the 3D segmentation node and the nodes it referenced, all created by the previous node
-                nodes = slicer.mrmlScene.GetNodesByClassByName("vtkMRMLScalarVolumeNode", "3D Segmentation")
-                nodes.UnRegister(None)
-                if nodes.GetNumberOfItems() == 1:
-                    nodeToRemove = nodes.GetItemAsObject(0)
-                    slicer.mrmlScene.RemoveNode(nodeToRemove.GetDisplayNode())
-                    slicer.mrmlScene.RemoveNode(nodeToRemove.GetStorageNode())
-                    slicer.mrmlScene.RemoveNode(nodeToRemove)
-
-                # Remove previous node values stored in variables
-                self.customParamNode.node3DSegmentation = 0
-                self.customParamNode.node3DSegmentationLabelMap = 0
+                self.removeTargetNodes()
 
                 # Loads segmentation files
                 fileFormats = ['.*\\.mha', '.*\\.dcm', '.*\\.nrrd', '.*\\.nii', '.*\\.hdr', '.*\\.img', '.*\\.nhdr']
@@ -1482,44 +1528,7 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                     segmentationNode = slicer.util.loadVolume(currentPath,
                                                               {"singleFile": True, "show": False})
 
-                    # Check if Segmentation file has less than 30 values:
-                    if np.unique(slicer.util.arrayFromVolume(segmentationNode)).size > 30:
-                        slicer.util.warningDisplay("This file contains more than 30 unique values. ")
-
-                    # Get array from volume
-                    segArray = arrayFromVolume(segmentationNode)
-                    uniqueLabels = np.unique(segArray)
-
-                    # Check for multi-label (more than just 0 and 1)
-                    nonZeroLabels = uniqueLabels[uniqueLabels != 0]
-
-                    if len(nonZeroLabels) > 1:
-                        # Remap to consecutive label values (e.g., 1, 2, 3, ...)
-                        remapDict = {label: i + 1 for i, label in enumerate(nonZeroLabels)}
-                        for oldVal, newVal in remapDict.items():
-                            segArray[segArray == oldVal] = newVal
-                        # Push updated array back into the segmentation node
-                        updateVolumeFromArray(segmentationNode, segArray)
-
-                    remappedLabels = list(range(1, len(nonZeroLabels) + 1))
-                    self.addAdditionalOverlayColorButtons(remappedLabels, segmentationNode)
-
-                    # Continue with existing logic
-                    self.logic.clearSliceForegrounds()
-                    segmentationNode.SetName("3D Segmentation")
-                    nodeID = shNode.GetItemByDataNode(segmentationNode)
-                    self.customParamNode.node3DSegmentation = nodeID
-
-                    # Create a label map of the 3D segmentation
-                    volumesModuleLogic = slicer.modules.volumes.logic()
-                    segmentationLabelMap = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLLabelMapVolumeNode', "3D Segmentation Label Map")
-                    volumesModuleLogic.CreateLabelVolumeFromVolume(slicer.mrmlScene, segmentationLabelMap, segmentationNode)
-
-                    labelMapID = shNode.GetItemByDataNode(segmentationLabelMap)
-                    self.customParamNode.node3DSegmentationLabelMap = labelMapID
-
-                    # Apply any pending colors that were stored before the label map was created
-                    self.applyPendingLabelColors()
+                    self.useTargetVolume(segmentationNode)
 
                 else:
                     self.customParamNode.path3DSegmentation = ''
@@ -1552,7 +1561,7 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
               self.applyPrewarpedMode(shNode)
               return  # try/finally still runs EndModify + GUI refresh
 
-          hasSegmentation = bool(self.customParamNode.path3DSegmentation)
+          hasSegmentation = bool(self.customParamNode.path3DSegmentation) or self.targetVolumeNode() is not None
           if not hasSegmentation:
             # Create a sequence browser and register only the image sequence.
             # No transforms, no label maps needed.
@@ -1566,14 +1575,7 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                              self.updateGUIFromParameterNode)
 
             # Store it so the rest of the UI knows playback is ready
-            self.customParamNode.sequenceBrowserNode = sequenceBrowserNode
-
-            # Clean up any leftover browser node from a previous Apply press
-            nodes = slicer.mrmlScene.GetNodesByClass("vtkMRMLSequenceBrowserNode")
-            nodes.UnRegister(None)
-            if nodes.GetNumberOfItems() == 2:
-              oldBrowser = nodes.GetItemAsObject(0)
-              slicer.mrmlScene.RemoveNode(oldBrowser)
+            self.replaceSequenceBrowser(sequenceBrowserNode)
 
             # Show first frame and reset playback controls
             self.resetVisuals()
@@ -1604,87 +1606,10 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
               self.customParamNode.transformsFilePath = ""
               transformsList = [[0.0, 0.0, 0.0] for _ in range(numImages)]
             if transformsList:
-              # Create transform nodes from the transform data and place them into a sequence node
-              transformsSequenceNode = \
-                self.logic.createTransformNodesFromTransformData(shNode, transformsList, numImages)
-
-              if not transformsSequenceNode:
+              if not self.playTranslations(transformsList):
                 # If cancelled unset param to hold path to the transformations .csv file
                 self.customParamNode.transformsFilePath = ""
-              else:
-                # Set a param to hold the sequence node which holds the transform nodes
-                self.customParamNode.sequenceNodeTransforms = transformsSequenceNode
-                # Create a sequence browser node
-                sequenceBrowserNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSequenceBrowserNode", \
-                                                                        "Sequence Browser")
-                sequenceBrowserNode.AddSynchronizedSequenceNode(self.customParamNode.sequenceNode2DImages)
-                sequenceBrowserNode.AddSynchronizedSequenceNode(self.customParamNode.sequenceNodeTransforms)
-                # We need to observe the changes to the sequence browser so that our GUI will update as
-                # the sequence progresses
-                self.addObserver(sequenceBrowserNode, vtk.vtkCommand.ModifiedEvent, \
-                                self.updateGUIFromParameterNode)
-                # Set a param to hold the sequence browser node
-                self.customParamNode.sequenceBrowserNode = sequenceBrowserNode
-                
-                # Since the code above added another set of image nodes, transforms nodes and
-                # sequence browser nodes, remove the unused sequence browser node, image nodes,
-                # and transforms nodes, if they exist
-                nodes = slicer.mrmlScene.GetNodesByClass("vtkMRMLSequenceBrowserNode")
-                nodes.UnRegister(None)
-                # Ensure that there is an extra sequence browser node, since we need exactly
-                # one sequence browser node at a time
-                if nodes.GetNumberOfItems() == 2:
-                  sequenceBrowserNodeToDelete = nodes.GetItemAsObject(0)
-                    
-                  # Remove the unused sequence browser node
-                  slicer.mrmlScene.RemoveNode(sequenceBrowserNodeToDelete)
 
-                  # Remove the unused Transforms Nodes Sequence, if it exists
-                  nodes = slicer.mrmlScene.GetNodesByClassByName("vtkMRMLSequenceNode", "Transform Nodes Sequence")
-                  nodes.UnRegister(None)
-                  if nodes.GetNumberOfItems() == 2:
-                    nodeToRemove = nodes.GetItemAsObject(0)
-                    slicer.mrmlScene.RemoveNode(nodeToRemove)
-                  
-                  # Remove the unused Transforms Nodes Sequence containing each linear transform node, if it exists
-                  nodes = slicer.mrmlScene.GetNodesByClassByName("vtkMRMLLinearTransformNode", "Transform Nodes Sequence")
-                  nodes.UnRegister(None)
-                  if nodes.GetNumberOfItems() == 2:
-                    nodeToRemove = nodes.GetItemAsObject(0)
-                    slicer.mrmlScene.RemoveNode(nodeToRemove.GetStorageNode())
-                    slicer.mrmlScene.RemoveNode(nodeToRemove)
-                
-                  # Remove the unused Image Nodes Sequence, containing each image node, if it exists
-                  nodes = slicer.mrmlScene.GetNodesByClassByName("vtkMRMLScalarVolumeNode", "Image Nodes Sequence")
-                  nodes.UnRegister(None)
-                  if nodes.GetNumberOfItems() == 2:
-                    nodeToRemove = nodes.GetItemAsObject(0)
-                    slicer.mrmlScene.RemoveNode(nodeToRemove)
-                    
-                  # Remove the image nodes of each slice view used to preserve the slice views
-                  nodes = slicer.mrmlScene.GetNodesByClass("vtkMRMLScalarVolumeNode")
-                  nodes.UnRegister(None)
-                  for node in nodes:
-                    if node.GetName() == 'Image Nodes Sequence':
-                      break
-                    if node.GetName() == node.GetAttribute('Sequences.BaseName'):
-                      slicer.mrmlScene.RemoveNode(node.GetDisplayNode())
-                      slicer.mrmlScene.RemoveNode(node)
-                self.overlayThicknessSlider.enabled = True
-                # Build the orientation map once before any visualize() calls.
-                # This permanently assigns each orientation to a view for this session.
-                layoutManager = slicer.app.layoutManager()
-                self.logic.buildOrientationMap(
-                    self.customParamNode.sequenceBrowserNode,
-                    self.customParamNode.sequenceNode2DImages,
-                    layoutManager
-                )
-
-
-                # Load first image of the sequence when all required inputs are satisfied
-                self.resetVisuals()
-                
-                
             else:
               # If the user inputted file in the Tranforms File input is not accepted, remove the nodes created
               # from the previously inputted transforms file, if it exists. Also, remove filepath in Transforms
@@ -1733,14 +1658,7 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 sequenceBrowserNode.SetPlaybackRateFps(10)
 
                 self.addObserver(sequenceBrowserNode, vtk.vtkCommand.ModifiedEvent, self.updateGUIFromParameterNode)
-                self.customParamNode.sequenceBrowserNode = sequenceBrowserNode
-
-                # Clean up any leftover browser node from a previous Apply press
-                nodes = slicer.mrmlScene.GetNodesByClass("vtkMRMLSequenceBrowserNode")
-                nodes.UnRegister(None)
-                if nodes.GetNumberOfItems() == 2:
-                    oldBrowser = nodes.GetItemAsObject(0)
-                    slicer.mrmlScene.RemoveNode(oldBrowser)
+                self.replaceSequenceBrowser(sequenceBrowserNode)
 
                 self.overlayThicknessSlider.enabled = True
                 layoutManager = slicer.app.layoutManager()
@@ -1758,7 +1676,10 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
               deformedMaskSequenceNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSequenceNode", "Deformed Mask Sequence")
               self.customParamNode.deformedMaskSequenceNode = deformedMaskSequenceNode
 
-              mask = sitk.ReadImage(self.customParamNode.path3DSegmentation)
+              if self.customParamNode.path3DSegmentation:
+                mask = sitk.ReadImage(self.customParamNode.path3DSegmentation)
+              else:
+                mask = sitkUtils.PullVolumeFromSlicer(self.targetVolumeNode())
               # Compute combined bounding box across all labels
               stats = sitk.LabelShapeStatisticsImageFilter()
               stats.Execute(mask)
@@ -1870,7 +1791,7 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
               self.addObserver(sequenceBrowserNode, vtk.vtkCommand.ModifiedEvent, self.updateGUIFromParameterNode)
 
               # Register sequence browser (for playback control in the UI)
-              self.customParamNode.sequenceBrowserNode = sequenceBrowserNode
+              self.replaceSequenceBrowser(sequenceBrowserNode)
 
               # Done—reset visuals to show new playback
               self.resetVisuals()
@@ -1892,6 +1813,224 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
       self.customParamNode.EndModify(wasModified)
       self._updatingGUIFromParameterNode = False
       self.updateGUIFromParameterNode()  # refresh UI now that loading is done
+
+  def targetVolumeNode(self):
+    """
+    Return the volume node of the current target, or None.
+    """
+    shNode = slicer.mrmlScene.GetSubjectHierarchyNode()
+    node = shNode.GetItemDataNode(self.customParamNode.node3DSegmentation) \
+        if self.customParamNode.node3DSegmentation else None
+    # After a saved scene is loaded, the stored id can belong to another node
+    return node if node and node.GetName() == "3D Segmentation" else None
+
+  def removeTargetNodes(self):
+    """
+    Remove the nodes of the current target from the scene.
+    """
+    self.removeSliceImageNodes()
+
+    # Remove the label map node and the nodes it referenced, all created by the previous node
+    nodes = slicer.mrmlScene.GetNodesByClassByName("vtkMRMLLabelMapVolumeNode", "3D Segmentation Label Map")
+    nodes.UnRegister(None)
+    if nodes.GetNumberOfItems() == 1:
+        nodeToRemove = nodes.GetItemAsObject(0)
+        slicer.mrmlScene.RemoveNode(nodeToRemove.GetDisplayNode())
+        if nodeToRemove.GetNumberOfDisplayNodes() == 1:
+            slicer.mrmlScene.RemoveNode(nodeToRemove.GetDisplayNode().GetNodeReference('volumeProperty'))
+            slicer.mrmlScene.RemoveNode(nodeToRemove.GetDisplayNode())
+        slicer.mrmlScene.RemoveNode(nodeToRemove.GetStorageNode())
+        slicer.mrmlScene.RemoveNode(nodeToRemove)
+
+    # Remove the 3D segmentation node and the nodes it referenced, all created by the previous node
+    nodes = slicer.mrmlScene.GetNodesByClassByName("vtkMRMLScalarVolumeNode", "3D Segmentation")
+    nodes.UnRegister(None)
+    if nodes.GetNumberOfItems() == 1:
+        nodeToRemove = nodes.GetItemAsObject(0)
+        slicer.mrmlScene.RemoveNode(nodeToRemove.GetDisplayNode())
+        slicer.mrmlScene.RemoveNode(nodeToRemove.GetStorageNode())
+        slicer.mrmlScene.RemoveNode(nodeToRemove)
+
+    # Remove previous node values stored in variables
+    self.customParamNode.node3DSegmentation = 0
+    self.customParamNode.node3DSegmentationLabelMap = 0
+
+  def useTargetVolume(self, segmentationNode):
+    """
+    Make this volume the target that is shown during playback.
+    :param segmentationNode: volume node that is not zero inside the target
+    """
+    # Check if Segmentation file has less than 30 values:
+    if np.unique(slicer.util.arrayFromVolume(segmentationNode)).size > 30:
+        slicer.util.warningDisplay("This file contains more than 30 unique values. ")
+
+    # Get array from volume
+    segArray = arrayFromVolume(segmentationNode)
+    uniqueLabels = np.unique(segArray)
+
+    # Check for multi-label (more than just 0 and 1)
+    nonZeroLabels = uniqueLabels[uniqueLabels != 0]
+
+    if len(nonZeroLabels) > 1:
+        # Remap to consecutive label values (e.g., 1, 2, 3, ...)
+        remapDict = {label: i + 1 for i, label in enumerate(nonZeroLabels)}
+        for oldVal, newVal in remapDict.items():
+            segArray[segArray == oldVal] = newVal
+        # Push updated array back into the segmentation node
+        updateVolumeFromArray(segmentationNode, segArray)
+
+    remappedLabels = list(range(1, len(nonZeroLabels) + 1))
+    self.addAdditionalOverlayColorButtons(remappedLabels, segmentationNode)
+
+    # Continue with existing logic
+    self.logic.clearSliceForegrounds()
+    segmentationNode.SetName("3D Segmentation")
+    shNode = slicer.mrmlScene.GetSubjectHierarchyNode()
+    nodeID = shNode.GetItemByDataNode(segmentationNode)
+    self.customParamNode.node3DSegmentation = nodeID
+
+    # Create a label map of the 3D segmentation
+    volumesModuleLogic = slicer.modules.volumes.logic()
+    segmentationLabelMap = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLLabelMapVolumeNode', "3D Segmentation Label Map")
+    volumesModuleLogic.CreateLabelVolumeFromVolume(slicer.mrmlScene, segmentationLabelMap, segmentationNode)
+
+    labelMapID = shNode.GetItemByDataNode(segmentationLabelMap)
+    self.customParamNode.node3DSegmentationLabelMap = labelMapID
+
+    # Apply any pending colors that were stored before the label map was created
+    self.applyPendingLabelColors()
+
+  def replaceSequenceBrowser(self, sequenceBrowserNode):
+    """
+    Use this sequence browser for playback, and remove the one of the previous playback.
+    """
+    previousBrowserNode = self.customParamNode.sequenceBrowserNode
+    self.customParamNode.sequenceBrowserNode = sequenceBrowserNode
+    if previousBrowserNode:
+      slicer.mrmlScene.RemoveNode(previousBrowserNode)
+    self.updateImageRendering()
+
+  def updateImageRendering(self):
+    """
+    Show or hide the current cine image in the 3D view.
+    """
+    browserNode = self.customParamNode.sequenceBrowserNode
+    imageNode = browserNode.GetProxyNode(self.customParamNode.sequenceNode2DImages) if browserNode else None
+    is3D = self.imageRendering.canShow(imageNode)
+    self.showImagesIn3DBox.enabled = is3D
+    showImage = is3D and self.showImagesIn3DBox.checked
+    self.imageRendering.show(imageNode if showImage else None)
+    # The slices would hide the inside of the body
+    self.logic.showSlicesIn3D = not showImage
+    if is3D:
+      layoutManager = slicer.app.layoutManager()
+      for name in layoutManager.sliceViewNames():
+        layoutManager.sliceWidget(name).mrmlSliceNode().SetSliceVisible(not showImage)
+
+  def goToImage(self, number):
+    """
+    Show one image of the sequence.
+    :param number: the first image has number 1
+    """
+    self.customParamNode.sequenceBrowserNode.SetPlaybackActive(False)
+    self.currentFrameInputBox.setValue(number)
+    self.onSkipImages()
+
+  def playTranslations(self, transformsList):
+    """
+    Create the nodes that move the target during playback, and show the first image.
+    :param transformsList: list with one [X, Y, Z] translation per cine image, in the DICOM
+    coordinate system
+    :return: False if the user cancelled
+    """
+    shNode = slicer.mrmlScene.GetSubjectHierarchyNode()
+    # Create transform nodes from the transform data and place them into a sequence node
+    transformsSequenceNode = \
+      self.logic.createTransformNodesFromTransformData(shNode, transformsList, len(transformsList))
+    if not transformsSequenceNode:
+      return False
+
+    # Set a param to hold the sequence node which holds the transform nodes
+    self.customParamNode.sequenceNodeTransforms = transformsSequenceNode
+    # Create a sequence browser node
+    sequenceBrowserNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSequenceBrowserNode", \
+                                                            "Sequence Browser")
+    sequenceBrowserNode.AddSynchronizedSequenceNode(self.customParamNode.sequenceNode2DImages)
+    sequenceBrowserNode.AddSynchronizedSequenceNode(self.customParamNode.sequenceNodeTransforms)
+    # We need to observe the changes to the sequence browser so that our GUI will update as
+    # the sequence progresses
+    self.addObserver(sequenceBrowserNode, vtk.vtkCommand.ModifiedEvent, \
+                    self.updateGUIFromParameterNode)
+    self.replaceSequenceBrowser(sequenceBrowserNode)
+
+    # Remove the image nodes and transforms nodes of the previous playback, if they exist
+
+    # Remove the unused Transforms Nodes Sequence, if it exists
+    nodes = slicer.mrmlScene.GetNodesByClassByName("vtkMRMLSequenceNode", "Transform Nodes Sequence")
+    nodes.UnRegister(None)
+    if nodes.GetNumberOfItems() == 2:
+      nodeToRemove = nodes.GetItemAsObject(0)
+      slicer.mrmlScene.RemoveNode(nodeToRemove)
+
+    # Remove the unused Transforms Nodes Sequence containing each linear transform node, if it exists
+    nodes = slicer.mrmlScene.GetNodesByClassByName("vtkMRMLLinearTransformNode", "Transform Nodes Sequence")
+    nodes.UnRegister(None)
+    if nodes.GetNumberOfItems() == 2:
+      nodeToRemove = nodes.GetItemAsObject(0)
+      slicer.mrmlScene.RemoveNode(nodeToRemove.GetStorageNode())
+      slicer.mrmlScene.RemoveNode(nodeToRemove)
+
+    # Remove the unused Image Nodes Sequence, containing each image node, if it exists
+    nodes = slicer.mrmlScene.GetNodesByClassByName("vtkMRMLScalarVolumeNode", "Image Nodes Sequence")
+    nodes.UnRegister(None)
+    if nodes.GetNumberOfItems() == 2:
+      nodeToRemove = nodes.GetItemAsObject(0)
+      slicer.mrmlScene.RemoveNode(nodeToRemove)
+
+    # Remove the image nodes of each slice view used to preserve the slice views
+    nodes = slicer.mrmlScene.GetNodesByClass("vtkMRMLScalarVolumeNode")
+    nodes.UnRegister(None)
+    for node in nodes:
+      if node.GetName() == 'Image Nodes Sequence':
+        break
+      if node.GetName() == node.GetAttribute('Sequences.BaseName'):
+        slicer.mrmlScene.RemoveNode(node.GetDisplayNode())
+        slicer.mrmlScene.RemoveNode(node)
+
+    self.overlayThicknessSlider.enabled = True
+    # Build the orientation map once before any visualize() calls.
+    # This permanently assigns each orientation to a view for this session.
+    layoutManager = slicer.app.layoutManager()
+    self.logic.buildOrientationMap(
+        self.customParamNode.sequenceBrowserNode,
+        self.customParamNode.sequenceNode2DImages,
+        layoutManager
+    )
+
+
+    # Load first image of the sequence when all required inputs are satisfied
+    self.resetVisuals()
+    return True
+
+  def showTrackingResult(self, translations):
+    """
+    Play the target with the translations that a tracker found.
+    :param translations: one [X, Y, Z] translation per cine image, in the DICOM coordinate system
+    """
+    self._updatingGUIFromParameterNode = True
+    wasModified = self.customParamNode.StartModify()
+    try:
+      # Masks per image take precedence over translations, so remove them
+      if self.customParamNode.deformedMaskSequenceNode:
+        slicer.mrmlScene.RemoveNode(self.customParamNode.deformedMaskSequenceNode)
+        self.customParamNode.deformedMaskSequenceNode = None
+      self.transformTypeDropdown.setCurrentText("Translation")
+      if self.playTranslations([[float(value) for value in row] for row in translations]):
+        self._appliedState = "overlay"
+    finally:
+      self.customParamNode.EndModify(wasModified)
+      self._updatingGUIFromParameterNode = False
+      self.updateGUIFromParameterNode()
 
   def applyPrewarpedMode(self, shNode):
     segFiles = sorted(self.customParamNode.files3DSegmentations)
@@ -1956,13 +2095,7 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     self.addObserver(sequenceBrowserNode, vtk.vtkCommand.ModifiedEvent,
                      self.updateGUIFromParameterNode)
-    self.customParamNode.sequenceBrowserNode = sequenceBrowserNode
-
-    # Clean up any leftover browser from a previous Apply
-    nodes = slicer.mrmlScene.GetNodesByClass("vtkMRMLSequenceBrowserNode")
-    nodes.UnRegister(None)
-    if nodes.GetNumberOfItems() == 2:
-        slicer.mrmlScene.RemoveNode(nodes.GetItemAsObject(0))
+    self.replaceSequenceBrowser(sequenceBrowserNode)
 
     self.overlayThicknessSlider.enabled = True
     self.logic.buildOrientationMap(sequenceBrowserNode,
@@ -2497,10 +2630,25 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
       # Checks if the current slice we're checking is displaying an image
       if sliceWidgetBackground is not None: 
         sliceNode = slicer.mrmlScene.GetNodeByID(f'vtkMRMLSliceNode{name}')
-        imageDict[name] = [sliceNode.GetFieldOfView(), sliceNode.GetXYZOrigin()]   
+        sliceToRAS = vtk.vtkMatrix4x4()
+        sliceToRAS.DeepCopy(sliceNode.GetSliceToRAS())
+        imageDict[name] = [sliceNode.GetFieldOfView(), sliceNode.GetXYZOrigin(), sliceToRAS]
     return imageDict
   
   def editSliceView(self, imageDict):
+    # A 3D image fills all slice views, so the user's place in each of them is kept
+    browserNode = self.customParamNode.sequenceBrowserNode
+    imageNode = browserNode.GetProxyNode(self.customParamNode.sequenceNode2DImages) if browserNode else None
+    if imageNode and imageNode.GetImageData() and imageNode.GetImageData().GetDataDimension() == 3:
+      for name, view in imageDict.items():
+        if view:
+          sliceNode = slicer.mrmlScene.GetNodeByID(f'vtkMRMLSliceNode{name}')
+          sliceNode.GetSliceToRAS().DeepCopy(view[2])
+          sliceNode.UpdateMatrices()
+          sliceNode.SetXYZOrigin(*view[1])
+          sliceNode.SetFieldOfView(*view[0])
+      return
+
     # Loop over all the slice views, and find the one that has changed FOV or XYZ coordinates
     sliceOfNewImage = None
     layoutManager = slicer.app.layoutManager()
@@ -2657,6 +2805,10 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     prev_sig = [w.blockSignals(True) for w in widgets]
 
     # 2) Clear inputs (pickers + derived UI)
+    self.trackingPanel.reset()
+    self.imageRendering.show(None)
+    self.showImagesIn3DBox.checked = False
+    self.showImagesIn3DBox.enabled = False
     if hasattr(self, "selector2DImagesFiles"): self.selector2DImagesFiles.clear()
     if hasattr(self, "selector3DSegmentationFiles"): self.selector3DSegmentationFiles.clear()
     if hasattr(self, "selectorTransformsFile"): self.selectorTransformsFile.setCurrentPath('')
@@ -2691,6 +2843,15 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     # 4) Wipe state so next run is clean
     if self.customParamNode:
+        browserNode = self.customParamNode.sequenceBrowserNode
+        for sequenceNode in (self.customParamNode.sequenceNode2DImages, self.customParamNode.sequenceNodeTransforms):
+            if sequenceNode:
+                proxyNode = browserNode.GetProxyNode(sequenceNode) if browserNode else None
+                slicer.mrmlScene.RemoveNode(sequenceNode)
+                if proxyNode:
+                    slicer.mrmlScene.RemoveNode(proxyNode.GetDisplayNode())
+                    slicer.mrmlScene.RemoveNode(proxyNode)
+        self.removeTargetNodes()
         self.customParamNode.files2DImages = []
         self.customParamNode.files3DSegmentations = []
         self.deformationFieldPaths = []
@@ -2710,6 +2871,8 @@ class TrackWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             slicer.mrmlScene.RemoveNode(nodes.GetItemAsObject(i))
         self.customParamNode.deformedMaskSequenceNode = None
 
+        if self.customParamNode.sequenceBrowserNode:
+            slicer.mrmlScene.RemoveNode(self.customParamNode.sequenceBrowserNode)
         self.customParamNode.sequenceBrowserNode = None
         # reset overlay look
         self.customParamNode.overlayAsOutline = True
@@ -3164,8 +3327,13 @@ class TrackTest(ScriptedLoadableModuleTest):
     """Run as few or as many tests as needed here.
     """
     self.setUp()
+    self.test_trackTarget()
+    self.setUp()
+    self.test_correctImage()
+    self.setUp()
+    self.test_loadScene()
     # check if folder exists
-    if self.cine_images_folder_path is None or self.csv_file_path is None or self.cine_files_paths is None or not os.path.exists(self.cine_images_folder_path) or not os.path.exists(self.csv_file_path) or not os.path.exists(self.cine_files_paths):
+    if self.cine_images_folder_path is None or self.csv_file_path is None or self.cine_files_paths is None or not os.path.exists(self.cine_images_folder_path) or not os.path.exists(self.csv_file_path):
         self.delayDisplay('Data is not available for testing',None,2000)
         return
     
@@ -3199,6 +3367,156 @@ class TrackTest(ScriptedLoadableModuleTest):
       for num in transform:
         self.assertTrue(isinstance(num, (float)))
 
+  def openMovingBall(self, motion, oneFile=False):
+    """
+    Load images of a ball that moves, and use the ball in the first image as the target.
+    :param motion: X, Y and Z of the ball in each image, in mm
+    :param oneFile: save all images in one file
+    """
+    folder = slicer.util.tempDirectory()
+    images = []
+    for shift in motion:
+      # A bright ball in front of a fixed pattern, with 1 mm voxels
+      image = sitk.GaussianSource(sitk.sitkFloat32, [40, 40, 30], [5, 5, 5], (np.array([20, 20, 14]) + shift).tolist(), 100)
+      images.append(image + sitk.GridSource(sitk.sitkFloat32, [40, 40, 30], [1, 1, 1], [9, 9, 9], scale=10))
+    if oneFile:
+      paths = [os.path.join(folder, "images.nii.gz")]
+      sitk.WriteImage(sitk.JoinSeries(images), paths[0])
+    else:
+      paths = [os.path.join(folder, f"image{index}.mha") for index in range(len(images))]
+      for image, path in zip(images, paths):
+        sitk.WriteImage(image, path)
+
+    slicer.util.selectModule("Track")
+    widget = slicer.modules.track.widgetRepresentation().self()
+    panel = widget.trackingPanel
+    widget.selector2DImagesFiles.paths = paths
+    self.assertEqual(widget.customParamNode.totalImages, len(motion))
+    self.assertFalse(panel.runButton.enabled)
+
+    # Outline the target
+    panel.onDraw()
+    segmentation = panel.editor.segmentationNode()
+    imageNode = panel.editor.sourceVolumeNode()
+    ball = (slicer.util.arrayFromVolume(imageNode) > 40).astype(np.uint8)
+    slicer.util.updateSegmentBinaryLabelmapFromArray(
+        ball, segmentation, segmentation.GetSegmentation().GetNthSegmentID(0), imageNode)
+    panel.onUseTarget()
+    self.assertIsNotNone(widget.targetVolumeNode())
+    self.assertTrue(panel.runButton.enabled)
+    return widget, folder
+
+  def shownPosition(self, widget):
+    """Return X, Y and Z of the target that is shown now."""
+    parameters = widget.customParamNode
+    matrix = vtk.vtkMatrix4x4()
+    parameters.sequenceBrowserNode.GetProxyNode(parameters.sequenceNodeTransforms).GetMatrixTransformToWorld(matrix)
+    return np.array([-matrix.GetElement(0, 3), -matrix.GetElement(1, 3), matrix.GetElement(2, 3)])
+
+  def test_trackTarget(self):
+    motion = np.array([[0, 0, 0], [1, 0, 2], [2, -1, 4], [1, 0, 3], [0, 0, 1]], dtype=float)
+    otherBrowser = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSequenceBrowserNode", "Not from Track")
+    widget, folder = self.openMovingBall(motion)
+    panel = widget.trackingPanel
+
+    for name in ("Template matching", "Image registration", "No tracking"):
+      panel.algorithmSelector.setCurrentText(name)
+      panel.onRun()
+      found = readResult(panel.resultSelector.currentNode()).translations
+      expected = np.zeros_like(motion) if name == "No tracking" else motion
+      self.assertLess(np.abs(found - expected).max(), 0.5)
+
+    # The first result plays again, and other sequences in the scene are not touched
+    panel.resultSelector.setCurrentNode(slicer.util.getNode("Template matching 1"))
+    widget.goToImage(3)
+    self.assertLess(np.abs(self.shownPosition(widget) - motion[2]).max(), 0.5)
+    self.assertTrue(slicer.mrmlScene.IsNodePresent(otherBrowser))
+
+    # An exported result is a valid transforms file, and can be imported again
+    path = os.path.join(folder, "result.csv")
+    exportResult(panel.resultSelector.currentNode(), path)
+    self.assertEqual(len(self.logic.validateTransformsInput(path, len(motion), ["X", "Y", "Z"])), len(motion))
+    imported = panel.importResult(path)
+    np.testing.assert_allclose(readResult(imported).translations,
+                               readResult(slicer.util.getNode("Template matching 1")).translations)
+
+    # The two results differ by the motion of the ball
+    compare = widget.comparePanel
+    compare.otherSelector.setCurrentNode(slicer.util.getNode("No tracking 1"))
+    largest = np.linalg.norm(readResult(imported).translations, axis=1).max()
+    self.assertIn(f"at most {largest:.1f} mm (image 3)", compare.summaryLabel.text)
+    widget.goToImage(4)
+    outline = slicer.util.getNode("Second Result Outline")
+    bounds = np.zeros(6)
+    outline.GetRASBounds(bounds)
+    np.testing.assert_allclose(bounds.reshape(3, 2).mean(axis=1), (-20, -20, 14), atol=0.6)
+
+    widget.onResetButton()
+    self.assertIsNone(widget.targetVolumeNode())
+    self.assertFalse(panel.runButton.enabled)
+    self.assertIsNone(slicer.mrmlScene.GetFirstNodeByName("Second Result Outline"))
+
+  def test_correctImage(self):
+    motion = np.array([[0, 0, 0], [1, 0, 2], [2, -1, 4], [1, 0, 3]], dtype=float)
+    widget, _ = self.openMovingBall(motion, oneFile=True)
+    panel = widget.trackingPanel
+    panel.algorithmSelector.setCurrentText("No tracking")
+    panel.onRun()
+    first = panel.resultSelector.currentNode()
+
+    # A move that is not used changes nothing
+    widget.goToImage(3)
+    panel.onMoveTarget()
+    panel.positionBoxes[0].value = 7
+    np.testing.assert_allclose(self.shownPosition(widget), (7, 0, 0))
+    panel.stopMoving()
+    np.testing.assert_allclose(self.shownPosition(widget), (0, 0, 0))
+
+    # A correction makes a copy, and stays at the image
+    panel.onMoveTarget()
+    for box, value in zip(panel.positionBoxes, motion[2]):
+      box.value = value
+    panel.onUsePosition()
+    corrected = panel.resultSelector.currentNode()
+    self.assertIsNot(corrected, first)
+    np.testing.assert_allclose(readResult(first).translations, 0)
+    np.testing.assert_allclose(readResult(corrected).translations[2], motion[2])
+    self.assertEqual(widget.currentFrameInputBox.value, 3)
+    np.testing.assert_allclose(self.shownPosition(widget), motion[2])
+
+    # The next run keeps the correction
+    panel.algorithmSelector.setCurrentText("Template matching")
+    panel.onRun()
+    result = readResult(panel.resultSelector.currentNode())
+    self.assertEqual(result.corrected.tolist(), [False, False, True, False])
+    np.testing.assert_allclose(result.translations[2], motion[2])
+    self.assertLess(np.abs(result.translations - motion).max(), 0.5)
+    widget.onResetButton()
+
+  def test_loadScene(self):
+    motion = np.array([[0, 0, 0], [1, 0, 2], [2, -1, 4]], dtype=float)
+    widget, folder = self.openMovingBall(motion)
+    panel = widget.trackingPanel
+    beforeRun = os.path.join(folder, "beforeRun.mrb")
+    slicer.util.saveScene(beforeRun)
+    panel.onRun()
+    afterRun = os.path.join(folder, "afterRun.mrb")
+    slicer.util.saveScene(afterRun)
+
+    # The tracking can start from a scene without a result
+    slicer.mrmlScene.Clear()
+    self.assertFalse(panel.runButton.enabled)
+    slicer.util.loadScene(beforeRun)
+    self.assertTrue(panel.runButton.enabled)
+    panel.onRun()
+    self.assertLess(np.abs(readResult(panel.resultSelector.currentNode()).translations - motion).max(), 0.5)
+
+    # A saved result plays
+    slicer.mrmlScene.Clear()
+    slicer.util.loadScene(afterRun)
+    widget.goToImage(3)
+    self.assertLess(np.abs(self.shownPosition(widget) - motion[2]).max(), 0.5)
+    widget.onResetButton()
 
 
 #

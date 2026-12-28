@@ -6,6 +6,16 @@ set(MODULE_PYTHON_SCRIPTS
   ${MODULE_NAME}.py
   utils/Helper.py
   utils/TrackLogic.py
+  CineTrackLib/__init__.py
+  CineTrackLib/ComparePanel.py
+  CineTrackLib/ImageRendering.py
+  CineTrackLib/MotionChart.py
+  CineTrackLib/problem.py
+  CineTrackLib/results.py
+  CineTrackLib/samples.py
+  CineTrackLib/series.py
+  CineTrackLib/trackers.py
+  CineTrackLib/TrackingPanel.py
   )
 
 set(MODULE_PYTHON_RESOURCES
@@ -18,6 +28,8 @@ set(MODULE_PYTHON_RESOURCES
   Resources/Icons/media-control-icons/stop.png
   Resources/Icons/ViewMore.png
   Resources/Icons/ViewMore2.png
+  Resources/Icons/CineTrackLung.png
+  Resources/Icons/CineTrackMRPlanes.png
   )
 
 #-----------------------------------------------------------------------------

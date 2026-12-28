@@ -8,6 +8,8 @@ import os, csv, re
 import SimpleITK as sitk
 import sitkUtils
 
+from CineTrackLib.series import readSeries, seriesLayout
+
 class TrackLogic(ScriptedLoadableModuleLogic):
   """This class should implement all the actual
   computation done by your module.  The interface
@@ -33,6 +35,7 @@ class TrackLogic(ScriptedLoadableModuleLogic):
       "Green": self.greenBackground,
       "Yellow": self.yellowBackground
     }
+    self.showSlicesIn3D = True  # for 3D images
     self.orientationToView = {}  # maps orientation string → view name, built once at Apply time
   
   def buildOrientationMap(self, sequenceBrowserNode, sequenceNode2DImages, layoutManager):
@@ -107,27 +110,37 @@ class TrackLogic(ScriptedLoadableModuleLogic):
         imageFiles.append(path)
     imageFiles.sort()
 
+    # One file can hold the whole series
+    images = self.readSeriesFile(imageFiles[0]) if len(imageFiles) == 1 else None
+    numImages = len(images) if images else len(imageFiles)
+
     # We only want to create a sequence node if image files were found within the provided paths
-    if len(imageFiles) != 0:
+    if numImages != 0:
       imagesSequenceNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSequenceNode",
                                                               "Image Nodes Sequence")
 
       # Create a progress/loading bar to display the progress of the images loading process
       progressDialog = qt.QProgressDialog("Loading cine images", "Cancel",
-                                          0, len(imageFiles))
+                                          0, numImages)
       progressDialog.minimumDuration = 0
 
-      for fileIndex in range(len(imageFiles)):
+      for fileIndex in range(numImages):
         # If the 'Cancel' button was pressed, we want to return to a default state
         if progressDialog.wasCanceled:
           # Remove sequence node
           slicer.mrmlScene.RemoveNode(imagesSequenceNode)
           return None, True
 
-        filepath = imageFiles[fileIndex]
+        filepath = imageFiles[0] if images else imageFiles[fileIndex]
         nodeName = (f"Image {fileIndex + 1} ({os.path.basename(filepath)})")
 
-        loadedImageNode = slicer.util.loadVolume(filepath, {"singleFile": True, "show": False})
+        if images:
+          isColor = images[fileIndex].GetNumberOfComponentsPerPixel() > 1
+          loadedImageNode = sitkUtils.PushVolumeToSlicer(
+            images[fileIndex], className="vtkMRMLVectorVolumeNode" if isColor else "vtkMRMLScalarVolumeNode")
+          loadedImageNode.CreateDefaultDisplayNodes()
+        else:
+          loadedImageNode = slicer.util.loadVolume(filepath, {"singleFile": True, "show": False})
         loadedImageNode.SetName(nodeName)
         # Place image node into sequence
         imagesSequenceNode.SetDataNodeAtValue(loadedImageNode, str(fileIndex))
@@ -142,7 +155,7 @@ class TrackLogic(ScriptedLoadableModuleLogic):
         slicer.util.forceRenderAllViews()
         slicer.app.processEvents()
 
-      print(f"{len(imageFiles)} cine images were loaded into 3D Slicer")
+      print(f"{numImages} cine images were loaded into 3D Slicer")
 
       # We do the following to clear the view of the slices. I expected {"show": False} to
       # prevent anything from being shown at all, but the first loaded image will appear in the
@@ -150,6 +163,18 @@ class TrackLogic(ScriptedLoadableModuleLogic):
       self.clearSliceForegrounds()
 
     return imagesSequenceNode, False
+
+  def readSeriesFile(self, path):
+    """
+    Reads a file that holds more than one cine image.
+    :return: list of SimpleITK images, or None if the file holds one image
+    """
+    layout = seriesLayout(path)
+    if layout == "slices" and not slicer.util.confirmYesNoDisplay(
+        f"{os.path.basename(path)} is one 3D image.\n\nDo its slices show the same place in the "
+        "body at different times?", "Cine Images"):
+      return None
+    return None if layout == "image" else readSeries(path)
 
   def loadMasksIntoSequenceNode(self, shNode, paths):
     """
@@ -753,7 +778,7 @@ class TrackLogic(ScriptedLoadableModuleLogic):
           )
 
           
-          sliceNode.SetSliceVisible(True)
+          sliceNode.SetSliceVisible(self.showSlicesIn3D)
 
         # Make the 3D segmentation visible in the 3D view
         tmpIdList = vtk.vtkIdList() # The nodes you want to display need to be in a vtkIdList
